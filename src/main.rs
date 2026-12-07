@@ -55,7 +55,14 @@ fn main() {
     .expect("Failed to find an appropriate adapter");
 
     let (device, queue) = pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor::default()
+        &wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits {
+                max_buffer_size: adapter.limits().max_buffer_size,
+                max_storage_buffer_binding_size: adapter.limits().max_storage_buffer_binding_size,
+                ..wgpu::Limits::default()
+            },
+            ..Default::default()
+        },
     ))
     .expect("NO DEVICE, FUCK YOU");
 
@@ -70,17 +77,35 @@ fn main() {
     config.present_mode = wgpu::PresentMode::AutoNoVsync;
     surface.configure(&device, &config);
 
-
-
     // ???? something
     use wgpu::util::DeviceExt;
+    use noise::{NoiseFn, Perlin};
 
     // 1D array of ints for voxels data maybe
-    let int_data: &[i32] = &[10, 20, 30, 40];
+    let size = 128;
+    let mut int_data: Vec<i32> = Vec::with_capacity((size * size * size) as usize);
+
+    // perlin
+    let perlin = Perlin::new(42);
+    let freq = 0.001;
+
+    for x in 0..size {
+        for z in 0..size {
+
+            let n = perlin.get([x as f64 * freq, z as f64 * freq]);
+            let height = (((n + 1.0) * 0.5) * size as f64) as i32;
+
+            for y in 0..size {
+                let voxel = if y <= height { 1 } else { 0 };
+                int_data.push(voxel);
+            }
+        }
+    }
+
     let int_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Int Array Buffer"),
-        contents: bytemuck::cast_slice(int_data),
-        usage: wgpu::BufferUsages::STORAGE,
+        contents: bytemuck::cast_slice(&int_data),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
     });
 
     // cam
@@ -114,8 +139,6 @@ fn main() {
         })
     };
     let mut storage_tex = create_storage_tex(config.width, config.height);
-
-
 
     // compute
     let compute_shader = device.create_shader_module(wgpu::include_wgsl!("compute.wgsl"));
@@ -175,9 +198,19 @@ fn main() {
     let sensitivity = 0.003_f32;
 
 
+    // time
+    let start_time = std::time::Instant::now();
+
     // MAIN LOOP
     while !window.should_close() {
+        let now = std::time::Instant::now();
+        let frame_duration = now - last_frame;
+        last_frame = now;
+
+        let delta = frame_duration.as_secs_f64().min(0.1);
+
         glfw.poll_events();
+
         for (_, event) in glfw::flush_messages(&events) {
             match event {
                 WindowEvent::Key(Key::Escape, _, Action::Press, _) => {
@@ -235,32 +268,73 @@ fn main() {
             }
         }
 
-        // vectors
+        let speed: f64 = 100.0;
+
+        let speed_frame = (speed * delta) as f32;
+
         let forward = [-yaw.sin(), 0.0, -yaw.cos()];
         let right = [yaw.cos(), 0.0, -yaw.sin()];
-        let speed = 0.05_f32;
+
+        // Accumulate movement vector to normalize diagonal speed
+        let mut move_dir = [0.0f32; 3];
 
         if window.get_key(Key::W) == Action::Press {
-            cam_pos[0] += forward[0] * speed;
-            cam_pos[2] += forward[2] * speed;
+            move_dir[0] += forward[0];
+            move_dir[2] += forward[2];
         }
         if window.get_key(Key::S) == Action::Press {
-            cam_pos[0] -= forward[0] * speed;
-            cam_pos[2] -= forward[2] * speed;
+            move_dir[0] -= forward[0];
+            move_dir[2] -= forward[2];
         }
         if window.get_key(Key::D) == Action::Press {
-            cam_pos[0] += right[0] * speed;
-            cam_pos[2] += right[2] * speed;
+            move_dir[0] += right[0];
+            move_dir[2] += right[2];
         }
         if window.get_key(Key::A) == Action::Press {
-            cam_pos[0] -= right[0] * speed;
-            cam_pos[2] -= right[2] * speed;
+            move_dir[0] -= right[0];
+            move_dir[2] -= right[2];
+        }
+        if window.get_key(Key::Space) == Action::Press {
+            move_dir[1] += 1.0;
+        }
+        if window.get_key(Key::LeftShift) == Action::Press {
+            move_dir[1] -= 1.0;
         }
 
+        // Normalize if moving so diagonal movement isn't faster
+        let len = (move_dir[0].powi(2) + move_dir[1].powi(2) + move_dir[2].powi(2)).sqrt();
+        if len > 0.0 {
+            cam_pos[0] += (move_dir[0] / len) * speed_frame;
+            cam_pos[1] += (move_dir[1] / len) * speed_frame;
+            cam_pos[2] += (move_dir[2] / len) * speed_frame;
+        }
 
-        // update view matrix
-        camera_data.inv_view = build_camera_matrix(cam_pos, yaw, pitch);
-        queue.write_buffer(&camera_buffer, 0, bytemuck::cast_slice(&[camera_data]));
+        // update voxels
+        let t = start_time.elapsed().as_secs_f32();
+        let size_usize = size as usize;
+
+        for x in 0..size_usize {
+            for z in 0..size_usize {
+                // sine wave
+                let fx = x as f32 * 0.03;
+                let fz = z as f32 * 0.03;
+                let wave = ((fx + t * 2.0).sin() + (fz + t * 1.5).cos()) * 0.25 + 0.5;
+                let height = (wave * (size as f32 - 1.0)) as usize;
+
+                // y
+                let col_start = (x * size_usize * size_usize) + (z * size_usize);
+                let column = &mut int_data[col_start..col_start + size_usize];
+
+                // fill mem fast
+                column[..=height].fill(1);
+                column[height + 1..].fill(0);
+            }
+        }
+
+        queue.write_buffer(&int_buffer, 0, bytemuck::cast_slice(&int_data));
+
+
+        
 
         // next frame from swap
         let frame = match surface.get_current_texture() {
@@ -282,7 +356,8 @@ fn main() {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        // update camera
+        // update camera view matrix
+        camera_data.inv_view = build_camera_matrix(cam_pos, yaw, pitch);
         queue.write_buffer(&camera_buffer, 0, bytemuck::cast_slice(&[camera_data]));
 
         // render encode
@@ -299,16 +374,14 @@ fn main() {
             compute_pass.set_pipeline(&compute_pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[]);
             compute_pass.dispatch_workgroups(
-                config.width.div_ceil(1),
-                config.height.div_ceil(1),
+                config.width.div_ceil(8),
+                config.height.div_ceil(8),
                 1,
             );
         }
 
         // update imgui
-        let now = std::time::Instant::now();
-        imgui.io_mut().update_delta_time(now - last_frame);
-        last_frame = now;
+        imgui.io_mut().update_delta_time(frame_duration);
 
         let (win_w, win_h) = window.get_size();
         imgui.io_mut().display_size = [win_w as f32, win_h as f32];
@@ -360,8 +433,10 @@ fn main() {
                 .unwrap();
         }
 
-        // submit command, draw screen
         queue.submit(std::iter::once(encoder.finish()));
         frame.present();
+
+        // Blocks the CPU just until the GPU finishes this frame's work
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
     }
 }
